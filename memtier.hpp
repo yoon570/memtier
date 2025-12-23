@@ -363,9 +363,10 @@ protected:
 };
 
 
-/* 
-*  BansheePolicy is directly from the pseudocode... 
-*  Current issue: expansion ratio is extremely high ~6k
+/**
+* Expansion ratio much better now. However, hitrate still poor
+* Modify params for better hitrate? Explore with sweeps?
+* Need to parametrize Banshee configs
 */
 class BansheePolicy : public Policy {
 public:
@@ -383,9 +384,7 @@ public:
         assert((cfg_.unclist_cap % bc_.assoc) == 0 && "unclist_cap divisible by assoc");
         bc_.num_sets = cfg_.unclist_cap / bc_.assoc;
 
-        // If you don't already have this in BansheeConfig, add it:
-        // bc_.cand_per_set = something >= assoc (e.g., 4*assoc).
-        if (bc_.cand_per_set == 0) bc_.cand_per_set = bc_.assoc; // minimal fallback
+        if (bc_.cand_per_set == 0) bc_.cand_per_set = bc_.assoc * 8;
 
         sets_.resize(bc_.num_sets);
         for (auto& s : sets_) {
@@ -402,80 +401,65 @@ public:
         MetaSet& meta = sets_[set];
 
         const bool hit_cached = contains(meta.cached, tag);
-        if (hit_cached) ++ctr_.unclist_hits;    // keep your naming if you want
-        else            ++ctr_.cpage_accesses;  // treat as miss
+        if (hit_cached) ++ctr_.unclist_hits;
+        else            ++ctr_.cpage_accesses;
 
-        // Miss-rate EWMA should reflect DRAM-cache miss rate (cached hit/miss).
         update_miss_rate_ewma(/*is_miss=*/!hit_cached);
 
-        // ----------------------------
         // Algorithm 1 line 3: sampling
-        // ----------------------------
         const double gate = clamp01(bc_.miss_rate_est * bc_.sampling_coeff);
-        if (rand_unit() >= gate) {
-            // Prose: if not sampled -> no metadata access, no replacement.
-            return;
-        }
-
-        // "metadata = loadMetadata(tag)" is implicit here, from pseudocode
+        if (rand_unit() >= gate) return;
 
         // Algorithm 1 line 5: "if tag is in metadata"
         auto it = meta.count.find(tag);
         const bool tracked = (it != meta.count.end());
 
-        if (tracked) {
-            // lines 6-15
-            uint64_t& cnt = it->second;
-            cnt++;
+        // ------------------------------------------------------------
+        // FIX: if tag is NOT tracked, admit into tag buffer if room
+        // ------------------------------------------------------------
+        if (!tracked) {
+            if (meta.candidates.size() < bc_.cand_per_set) {
+                // Avoid duplicates in either structure
+                if (!contains(meta.candidates, tag) && !contains(meta.cached, tag)) {
+                    meta.candidates.push_back(tag);
+                }
+                meta.count.emplace(tag, 1ULL); // seed nonzero
+                return; // admission only; no replacement on this access
+            }
 
-            // lines 7-9: only if tag is in metadata.candidates (not cached)
-            if (contains(meta.candidates, tag)) {
-                const uint64_t min_cached = cached_min_count(meta);
-                if (cnt > min_cached + bc_.threshold) {
-                    // Insert requested page into DRAM cache, evict min-count cached page,
-                    // and swap metadata of the two pages.
-                    promote_from_candidates(meta, tag, op);
+            // Tag buffer full: victim lottery (Algorithm 1 lines 19-22)
+            if (!meta.candidates.empty()) {
+                const uint64_t victim = meta.candidates[std::rand() % meta.candidates.size()];
+                const uint64_t victim_cnt = get_count_safe(meta, victim);
+                const uint64_t denom = std::max<uint64_t>(victim_cnt, 1ULL);
+
+                if (rand_unit() < (1.0 / double(denom))) {
+                    replace_candidate(meta, victim, tag);
+                    meta.count.emplace(tag, 1ULL); // start tracking new tag
                 }
             }
-
-            // lines 10-15: saturation -> halve all counters
-            if (cnt >= bc_.max_count_value) {
-                for (auto& p : meta.count) p.second >>= 1;
-                for (auto& p : meta.count) p.second = std::max<uint64_t>(p.second, 1); // Count should be 1 on insert
-            }
-
-            // line 16: storeMetadata(tag, meta) is implicit.
             return;
         }
 
-        
-        // Algorithm 1 lines 17-23: tag not in metadata
-        // victim = random from metadata.candidates
-        if (!meta.candidates.empty()) {
-            const uint64_t victim = meta.candidates[std::rand() % meta.candidates.size()];
-            const uint64_t victim_cnt = get_count_safe(meta, victim);
+        // tracked: lines 6-15
+        uint64_t& cnt = it->second;
+        ++cnt;
 
-            // If victim.count is 0, 1/victim.count is invalid; real HW would not keep 0.
-            // We treat 0 as 1 here to keep semantics meaningful.
-            const uint64_t denom = std::max<uint64_t>(victim_cnt, 1ULL);
-            if (rand_unit() < (1.0 / double(denom))) {
-                // Replace victim (in the candidates list) with the requested page.
-                replace_candidate(meta, victim, tag);
-
-                // Ensure the new tag is now tracked in metadata
-                meta.count.emplace(tag, 1ULL);
-            }
-        } else {
-            // If no candidates exist yet, you need a policy choice.
-            // Closest to intent: add the new tag as a candidate and start tracking.
-            if (meta.candidates.size() < bc_.cand_per_set) {
-                meta.candidates.push_back(tag);
-                meta.count.emplace(tag, 1ULL);
+        // lines 7-9: only if tag is in metadata.candidates (not cached)
+        if (contains(meta.candidates, tag)) {
+            const uint64_t min_cached = cached_min_count(meta);
+            if (cnt > min_cached + bc_.threshold) {
+                expand_from_candidates(meta, tag, op); // does attribute_expansion(op)
             }
         }
 
-        // line 24 end; storeMetadata implicit.
-        (void)op;
+        // lines 10-15: saturation -> halve all counters
+        if (cnt >= bc_.max_count_value) {
+            for (auto& p : meta.count) {
+                p.second >>= 1;
+                p.second = std::max<uint64_t>(p.second, 1ULL);
+            }
+        }
     }
 
 private:
@@ -515,11 +499,8 @@ private:
         return (mn == std::numeric_limits<uint64_t>::max()) ? 0ULL : mn;
     }
 
-    void promote_from_candidates(MetaSet& meta, uint64_t tag, char op) {
-        // Ensure the tag is not already cached (it should be a candidate).
-        // Pick cached victim with minimum count.
+    void expand_from_candidates(MetaSet& meta, uint64_t tag, char op) {
         if (meta.cached.size() < bc_.assoc) {
-            // Empty way: just cache it, and remove from candidates.
             meta.cached.push_back(tag);
             erase_one(meta.candidates, tag);
             attribute_expansion(op);
@@ -533,36 +514,31 @@ private:
             if (c < minc) { victim = t; minc = c; }
         }
 
-        // Replace victim in cached with tag.
         for (auto& t : meta.cached) {
             if (t == victim) { t = tag; break; }
         }
 
-        // Remove tag from candidates; optionally move victim into candidates (swap metadata intent).
         erase_one(meta.candidates, tag);
         if (meta.candidates.size() < bc_.cand_per_set) {
             meta.candidates.push_back(victim);
         } else if (!meta.candidates.empty()) {
-            // If candidates full, evict a random candidate entry to make room for victim.
             meta.candidates[std::rand() % meta.candidates.size()] = victim;
         }
-
-        // "Swap the metadata of the two pages": necessary? Mimicking the Banshee pseudocode
-        std::swap(meta.count[tag], meta.count[victim]);
 
         attribute_expansion(op);
     }
 
-    static void erase_one(std::vector<uint64_t>& v, uint64_t x) { // Deletion
+    static void erase_one(std::vector<uint64_t>& v, uint64_t x) {
         auto it = std::find(v.begin(), v.end(), x);
         if (it != v.end()) v.erase(it);
     }
 
-    static void replace_candidate(MetaSet& meta, uint64_t victim, uint64_t tag) { // Cache entry replacement
+    static void replace_candidate(MetaSet& meta, uint64_t victim, uint64_t tag) {
         auto it = std::find(meta.candidates.begin(), meta.candidates.end(), victim);
         if (it != meta.candidates.end()) *it = tag;
     }
 };
+
 
 // LRU policy: cpage (implicit) → clist → unclist
 class LRUPolicy : public Policy {
@@ -748,4 +724,5 @@ inline Policy* make_banshee(size_t unclist_cap,
     
 
 } // namespace memtier
+
 
